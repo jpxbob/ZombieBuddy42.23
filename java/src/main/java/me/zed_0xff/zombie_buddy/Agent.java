@@ -9,6 +9,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import me.zed_0xff.zombie_buddy.frontend.ModApprovalFrontends;
+import net.bytebuddy.agent.builder.AgentBuilder;
+import net.bytebuddy.asm.Advice;
+import net.bytebuddy.matcher.ElementMatchers;
 import zombie.core.Core;
 
 public class Agent {
@@ -40,7 +43,6 @@ public class Agent {
         String propPrefix = arguments.get("prop_prefix");
         if (!Utils.isBlank(propPrefix)) {
             final String propertyPrefix = propPrefix.endsWith(".") ? propPrefix : propPrefix + ".";
-            // Snapshot property names to avoid ConcurrentModificationException; null values skipped.
             System.getProperties().stringPropertyNames().stream()
                 .filter(key -> key.startsWith(propertyPrefix))
                 .forEach(key -> {
@@ -61,20 +63,12 @@ public class Agent {
             }
         }
 
-        // Java mod loading policy for unknown/changed JARs.
-        // Values: prompt (default), deny-new, allow-all
-        // Always lock, even if no arg was passed, so a later-loading Java mod
-        // can't be the first to call Loader.setPolicy().
         Loader.setPolicy(arguments.getOrDefault("policy", "prompt"));
-
-        // When false, a missing .zbs sidecar is treated like an invalid signature (except policy=allow-all skips ZBS).
         Loader.g_allowUnsignedMods = Boolean.parseBoolean(arguments.getOrDefault("allow_unsigned_mods", "true"));
         Logger.info("allow_unsigned_mods=" + Loader.g_allowUnsignedMods);
 
-        // Java mod UI: auto (default), swing (Swing batch + TinyFD per-mod), tinyfd, console (stdin/headless).
         Loader.configureApprovalFrontend(arguments.getOrDefault("frontend", ModApprovalFrontends.ARG_AUTO));
 
-        // Check ZB_VERBOSITY environment variable - it overrides command line value
         String envVerbosity = System.getenv("ZB_VERBOSITY");
         if (!Utils.isBlank(envVerbosity)) {
             try {
@@ -94,8 +88,6 @@ public class Agent {
         }
 
         if( arguments.containsKey("patches_jar")) {
-            // Support multiple JARs separated by semicolon
-            // Each entry must be in format <path>:<package_name>
             List<PatchesJarEntry> patchesJarEntries = new ArrayList<>();
             String[] entries = arguments.get("patches_jar").split(";");
             for (String entry : entries) {
@@ -120,8 +112,7 @@ public class Agent {
                 Loader.loadJar(entry.jarPath, entry.packageName, null, Loader.Phase.PREMAIN);
             }
         }
-        
-        // Register onGameInitComplete hooks based on arguments
+
         if (arguments.containsKey("exit_after_game_init")) {
             Callbacks.onGameInitComplete.register(Agent::exitOnGameInitComplete);
         }
@@ -131,6 +122,15 @@ public class Agent {
                 Exposer.exposeClass(className);
             }
         }
+
+        // ========== 新增：等 LuaManager 加载完成再 expose ==========
+        new AgentBuilder.Default()
+                .type(ElementMatchers.named("zombie.Lua.LuaManager"))
+                .transform((builder, type, classLoader, module) ->
+                        builder.visit(Advice.to(LuaManagerReadyAdvice.class)
+                                .on(ElementMatchers.isStatic().and(ElementMatchers.isClinit())))
+                )
+                .installOn(inst);
 
         Loader.initConfig();
         Logger.info("Agent installed.");
@@ -173,22 +173,20 @@ public class Agent {
         return Path.of(System.getProperty("user.home"), ".zombie_buddy");
     }
 
-    /** Called from Callbacks when exit_after_game_init was requested. */
     private static void exitOnGameInitComplete() {
         if (arguments.containsKey("exit_after_game_init")) {
             Logger.info("Exiting after game init as requested.");
             Core.getInstance().quit();
         }
     }
-    
+
     private static class PatchesJarEntry {
         final Path jarPath;
         final String packageName;
-        
+
         PatchesJarEntry(String jarPath, String packageName) {
             this.jarPath = Path.of(jarPath);
             this.packageName = packageName;
         }
     }
-
 }
